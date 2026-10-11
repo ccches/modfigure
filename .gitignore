@@ -1,0 +1,37 @@
+# Swap / editor / OS junk
+.DS_Store
+Thumbs.db
+desktop.ini
+ehthumbs.db
+*.swp
+*~
+~$*.docx
+
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+build/
+dist/
+.venv/
+venv/
+env/
+
+# Node (optional PNG rendering only)
+node_modules/
+package-lock.json
+yarn.lock
+pnpm-lock.yaml
+
+# Local test artifacts (leading "/" anchors to repo root,
+# so examples/*/output/ which holds the expected outputs stays tracked)
+/out/
+/output/
+/tmp/
+*.log
+_path.txt
+
+# IDE
+.idea/
+.vscode/
+*.code-workspace
