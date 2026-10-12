@@ -35,14 +35,11 @@ import json
 import math
 
 # ---------------------------------------------------------------- 基础图元
-FONT_SONG = "'SimSun','宋体',serif"
-FONT_YAHEI = "'Microsoft YaHei','SimSun','PingFang SC','sans-serif'"
+FONT_SONG = ("'SimSun','宋体','Songti SC','STSong','Noto Serif CJK SC',"
+             "'Source Han Serif SC','Noto Serif SC',serif")
 
 # 运行期开关（由命令行设置，vtext 会读）
 CFG = {'latin_upright': False}
-
-DEFS = ('<defs><marker id="ar" markerWidth="9" markerHeight="9" refX="9" refY="4.5" '
-        'orient="auto"><path d="M0,0 L9,4.5 L0,9 z" fill="black" stroke="none"/></marker></defs>')
 
 
 def esc(s):
@@ -67,9 +64,12 @@ class Svg:
         head = ('<svg xmlns="http://www.w3.org/2000/svg" width="%d" height="%d" '
                 'viewBox="0 0 %d %d" font-family=%s>'
                 % (self.w, self.h, self.w, self.h, '"' + self.font.replace("'", "") + '"'))
-        doc = (head + '\n' + DEFS + '\n'
+        doc = (head + '\n'
                + '<rect x="0" y="0" width="%d" height="%d" fill="white"/>\n' % (self.w, self.h)
                + '\n'.join(self.body) + '\n</svg>\n')
+        d = os.path.dirname(os.path.abspath(path))
+        if d and not os.path.isdir(d):
+            os.makedirs(d, exist_ok=True)
         with open(path, 'w', encoding='utf-8') as f:
             f.write(doc)
         return path

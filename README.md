@@ -4,6 +4,8 @@
 
 Turn a plain list of modules and functions into a clean SVG tree diagram with vertically-set Chinese labels. Zero mandatory dependencies.
 
+**设计取向：内容交给 LLM，几何交给脚本。** 大模型负责从需求文档里抽出模块与功能项、整理成 Markdown 表格或 JSON；生成器只做确定性渲染——坐标、换行、双排切分、连线、自检全部由代码计算。这样出图结果稳定可复现，不会因「模型凭感觉排版」而每次都不一样。
+
 <p>
   <img src="examples/case1-community-double-row/output/png/example1-double-row.png" alt="example: double row layout" width="70%">
 </p>
@@ -33,21 +35,41 @@ Windows 上有包装脚本，会自己找解释器：
 .\scripts\draw.ps1 --from-md .\examples\case1-community-double-row\structure.md -o .\out\fig.svg
 ```
 
-跑完会打印一行自检结果，**四项全 0 才算生成合格**，不合格以退出码 1 结束：
+跑完会打印三行，中间那行是自检结果，**四项全 0 才算生成合格**，不合格以退出码 1 结束：
 
 ```
-example1-double-row.svg  size=990x800  rect_out=0  line_through=0  trunk_off=-1.0  missing=0
+modules=9  rows=2  上排=4  下排=5  (上排宽720 / 下排宽910)  latin_upright=False
+example1-double-row.svg      size=990x800  rect_out=0  line_through=0  trunk_off=-1.0  missing=0
+SVG -> .../example1-double-row.svg | self-check OK
 ```
+
+注意：自检**先写文件再校验**。四项不全 0 时 SVG 已经落盘（内容是最后一次布局的结果），只是退出码为 1——别把它当成品交付。
+输出目录不存在时会自动创建。
 
 ## 它产出的图长什么样
 
 | 特性 | 说明 |
 |---|---|
-| 矢量 SVG | Word 2016+ / LibreOffice / 现代 LaTeX 可直接插入，缩放不模糊 |
-| 无箭头、无填充色 | 全部 `fill="none"` + `stroke="black"` |
+| 矢量 SVG | Word 2016+ / LibreOffice 可直接插入，缩放不模糊（LaTeX 需 `svg` 宏包等额外转换步骤） |
+| 无箭头、无填充色 | 图元一律 `fill="none"` + `stroke="black"`；另有一张白色底衬 `rect` 铺满画布 |
 | 功能名竖排 | 汉字**逐字正立**堆叠，不是整体旋转 |
 | 宋体优先 | 非 Windows 会回退到 Songti SC / Noto Serif CJK |
 | 四项自检 | 图元越界、连线穿框、主干偏移、文字缺失，任一不为 0 即失败 |
+
+## 为什么适合配合 Agent 使用
+
+这个工具把「写什么」和「怎么画」彻底分开：
+
+| 环节 | 谁来做 | 理由 |
+|---|---|---|
+| 理解需求、抽取模块与功能项 | LLM | 本来就是模型擅长的：读文档、归纳层级、统一措辞 |
+| 拼成 Markdown 表格 / JSON | LLM | 纯文本，模型输出稳定，格式错了肉眼就能看出来 |
+| 坐标、换行、双排切分、连线 | 脚本 | 确定性计算，不靠模型猜 |
+| 判断这张图对不对 | 脚本自检 | 四项几何检查全 0 才产出；失败时打印具体是哪一项、哪个图元 |
+
+对 agent 来说这是一份很干净的契约：**产出一份文本 → 跑一条命令 → 读那一行自检输出**。
+不需要让模型去看图片，也不需要它估算像素坐标——那正是它最容易出错的地方。
+自检不过时，终端会指明问题（例如「连线穿过第 3 个模块框」），agent 据此调整输入文本再跑一次即可。
 
 ## 两种版式
 
@@ -60,7 +82,7 @@ example1-double-row.svg  size=990x800  rect_out=0  line_through=0  trunk_off=-1.
 
 ### A. Markdown 表格（`--from-md`）
 
-自动跳过表头与 `|---|` 分隔行、剥离前导序号：
+自动跳过表头与 `|---|` 分隔行、剥离前导序号，并**给模块标题补「模块」后缀**（`1 业主与认证` → `业主与认证模块`）：
 
 ```
 | 模块 | 功能项 |
@@ -119,14 +141,25 @@ node scripts/render_svg2png.js out/example1.svg     # 输出到 out/png/
 
 ## 已知限制
 
-1. **字体依赖。** 默认字体族是 Windows 的 `SimSun`。macOS 回退到 `Songti SC`、Linux 到 `Noto Serif CJK`，观感接近但字形不同。要求必须用宋体时，需自行安装并调整 `FONT_SONG`。
+1. **字体依赖。** 默认字体链是
+   `SimSun → 宋体 → Songti SC → STSong → Noto Serif CJK SC → Source Han Serif SC → Noto Serif SC → serif`，
+   **完全不联网**，不加载任何远程字体（产物 SVG 里没有外链、`@font-face` 或 `<image>`）。
+   观感接近但字形不同：Windows 是宋体、macOS 是华文宋体、Linux 是思源宋体。要求必须某一种时，自行调整 `FONT_SONG`。
 2. **字宽是估算的。** 布局用「汉字约 0.53em」估算文字宽度来决定框宽——这是宋体的实测经验值。**换成非等宽 CJK 字体时，估算可能偏小导致文字溢出框外**，此时请把模块名改短或用 `--order` 调整分布。
 3. **自动切分只挑切分点，不重排顺序。** 保持你文档里的模块编号顺序，只在哪儿断开做选择。想要「两排宽度更均衡」就得打乱编号顺序——那时用 `--order` 手动指定。
 4. **尽量别用命令行传中文。** Windows PowerShell 5.1 上直接敲 `--root "某某系统"` 没问题，但如果把调用语句写进一个 **.ps1 脚本**，那个脚本必须存成 UTF-8 **with BOM**，否则中文字面量会被读成 GBK，生成「内容乱码但自检依然全 0」的图。最稳的做法是把系统名写进 Markdown 首行标题或 JSON 的 `root` 字段。
 
 ## 作为 Agent Skill 使用
 
-整目录放进你的 skills 目录即可当成 Agent Skill 用（Claude Code / WorkBuddy / Cursor 等），`SKILL.md` 里写了 agent 该怎么调用。命令行用法对人类更直接，Skill 版适合「帮我画张模块图」这类对话场景。
+整目录放进你的 skills 目录即可当成 Agent Skill 用（Claude Code / WorkBuddy / Cursor 等）。
+**这是它被设计出来的主要用法**：`SKILL.md` 是给 agent 看的调用手册，里面写了「先问清什么 → 写成什么格式的文本 → 跑哪条命令 → 看哪行输出判断成败」。
+
+- 对话场景（推荐）：「帮我画张模块图」 → agent 读 `SKILL.md`，把需求整理成 spec 文本，跑命令，凭自检结果决定交付还是重试。
+- 命令行场景：人自己写 Markdown 表格 / JSON 直接跑，README 就是这份说明书。
+
+## 变更记录
+
+见 [CHANGELOG.md](CHANGELOG.md)。
 
 ## 许可证
 

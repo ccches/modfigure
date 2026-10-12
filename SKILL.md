@@ -162,6 +162,8 @@ JSON 里 `split: N` 等价于强制上排 N 个。
 - v3：修单排主干未对准中间模块 + 新增 `trunk_off` 自检；补一键脚本与两个可复现案例
 - v4：开源化——移除所有硬编码本机路径（改为运行时探测解释器）、示例换成脱敏的虚构案例、PNG 降级为可选依赖、补 LICENSE / README / .gitignore / .gitattributes
 - v5：开源化实测暴露三个移植问题并修复：`render_svg2png.js` 多文件时 PNG 全落到第一个文件目录；PowerShell 5.1 下中文输出变乱码（需强制 UTF-8 控制台）；native 命令写 stderr 被误判为致命错误导致脚本提前终止
+- v6：`-o` 的父目录不存在时自动创建（此前抛 `FileNotFoundError`）；删除死常量 `FONT_YAHEI`
+  与产物 SVG 里从未被引用的箭头 `marker` 定义
 
 ## 安全
 
