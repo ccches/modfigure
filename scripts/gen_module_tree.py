@@ -27,6 +27,10 @@ Markdown 表格输入（--from-md）支持这种行：
   rect_out      —— 图元越出画布
   line_through  —— 有连线穿过根节点框内部
   missing       —— 文字缺失（先按文档序拼串再匹配，避免竖排拆字误报）
+  text_over     —— 文字撑破所在的框（竖排功能名 > 框高，或根节点/模块名 > 框宽）
+
+功能框高度会自动适配最长文案（只加不减：默认 152 是下限），
+所以文案再长也不会撑爆框——真撑爆了会被 text_over 抓住并让退出码变 1。
 """
 import os
 import re
@@ -94,12 +98,12 @@ def line(x1, y1, x2, y2, sw=1.4, dash=None, marker=False):
             'stroke-width="%s"%s%s/>' % (x1, y1, x2, y2, sw, d, m))
 
 
-def vtext(cx, cy, text, fs=18, lh=20):
-    """竖排文字：汉字逐字正立堆叠；连续 ASCII 段整体旋转 90°（符合中文竖排排版习惯）
+def _vtext_items(text, fs=18, lh=20):
+    """把文字切成竖排片段 → [(文本, 是否旋转, 该片段占高)]
 
-    注意 rotate(90) 才是标准方向（等同 Word/CSS vertical-rl 对拉丁文的处理）。
-    若设了 CFG['latin_upright']（命令行 --latin-upright），拉丁串改为逐字符正立堆叠，
-    适合 AI / JWT 这类短缩写（与部分参考图一致）。
+    汉字逐字正立堆叠（各占一个行距）；连续 ASCII 段整体旋转 90°（占高 = 字符数 ×
+    字号 × 0.62，即西文平均字宽）。CFG['latin_upright'] 时拉丁串改为逐字符正立。
+    排版与「量尺寸」共用这一段逻辑，避免两处算法漂移。
     """
     runs, cur, cur_ascii = [], '', None
     for ch in text:
@@ -126,7 +130,28 @@ def vtext(cx, cy, text, fs=18, lh=20):
         else:
             for ch in s:
                 items.append((ch, False, lh))
+    return items
 
+
+def vtext_h(text, fs=18, lh=20):
+    """竖排后占用的总高度（= 各片段占高之和）"""
+    return sum(i[2] for i in _vtext_items(text, fs, lh))
+
+
+def vtext_w(text, fs=18, lh=20):
+    """竖排后占用的最大宽度（非汉字按 1em 保守估，旋转的 ASCII 段同理）"""
+    ws = [fs * (0.75 if rot else 1.0) for _, rot, _ in _vtext_items(text, fs, lh)]
+    return max(ws) if ws else 0.0
+
+
+def vtext(cx, cy, text, fs=18, lh=20):
+    """竖排文字：汉字逐字正立堆叠；连续 ASCII 段整体旋转 90°（符合中文竖排排版习惯）
+
+    注意 rotate(90) 才是标准方向（等同 Word/CSS vertical-rl 对拉丁文的处理）。
+    若设了 CFG['latin_upright']（命令行 --latin-upright），拉丁串改为逐字符正立堆叠，
+    适合 AI / JWT 这类短缩写（与部分参考图一致）。
+    """
+    items = _vtext_items(text, fs, lh)
     total = sum(i[2] for i in items)
     y = cy - total / 2.0
     out = []
@@ -142,12 +167,24 @@ def vtext(cx, cy, text, fs=18, lh=20):
 
 
 # ---------------------------------------------------------------- 布局参数
-BW, BG, BH = 30, 10, 152          # 功能框：宽 / 间距 / 高
+BW, BG, BH = 30, 10, 152          # 功能框：宽 / 间距 / 高（BH 是下限，实际会按文案加高）
+BH_PAD = 16                       # 功能框自动加高时上下预留的总量
 VF, VLH = 18, 20                  # 竖排文字：字号 / 行距
 MF, MODH = 14, 36                 # 模块框：字号 / 高
 RW, RH, RF = 300, 46, 16          # 根节点框：宽 / 高 / 字号
 GAP, MARGIN = 40, 40              # 列间距 / 画布边距
 BUS_GAP, G1, G2, G3 = 86, 40, 34, 24   # 根→主母线 / 模块→主母线 / 模块→子母线 / 子母线→功能框
+
+
+def fit_box_height(modules, base=None, pad=BH_PAD):
+    """功能框高度 = max(基准高, 最长文案竖排净高 + 留白)
+
+    **只加不减**：文案都短时仍是基准高（默认 152），既有图件的尺寸一字不变；
+    文案长时整体加高，保证不撑爆。同图内所有功能框等高，视觉整齐。
+    """
+    base = BH if base is None else base
+    need = [vtext_h(f, VF, VLH) for m in modules for f in m['funcs']]
+    return max(base, int(math.ceil((max(need) if need else 0) + pad)))
 
 
 def col_width(mod):
@@ -215,16 +252,21 @@ def draw(spec, out_path):
         x0_single = cxc - ref
         cy = MARGIN + RH / 2.0            # 根贴顶
     else:
-        W = max(row_width(top), row_width(bot)) + MARGIN * 2
+        # 排宽比根节点框还窄时（模块很少），画布必须至少容得下根框，否则根框越界
+        W = max(max(row_width(top), row_width(bot)) + MARGIN * 2, RW + MARGIN * 2)
         cxc = W / 2.0
         cy = 400.0
     H = cy + BUS_GAP + G1 + MODH + G2 + G3 + BH + 28
 
     svg = Svg(W, H)
     boxes = []
+    over = []                                  # 文字撑破框的清单（供 text_over 自检）
     root_rect = (cxc - RW / 2, cy - RH / 2, RW, RH)
     svg.add(rect(*root_rect, sw=1.6))
     svg.add(T(cxc, cy + RF * 0.36, spec['root'], RF))
+    if text_w(spec['root'], RF) > RW - 10:
+        over.append(('root', spec['root'],
+                     text_w(spec['root'], RF) - (RW - 10), '宽'))
 
     def draw_row(mods, updown, x0=None):
         """updown=+1 上排（功能框朝上）；-1 下排（功能框朝下）"""
@@ -258,12 +300,20 @@ def draw(spec, out_path):
             svg.add(line(ccx, bus_y, ccx, mod_bottom if updown > 0 else mod_top))
             svg.add(rect(ccx - cw / 2, mod_top, cw, MODH))
             svg.add(T(ccx, mod_top + MODH / 2 + MF * 0.36, m['title'], MF))
+            if text_w(m['title'], MF) > cw - 4:
+                over.append(('module', m['title'],
+                             text_w(m['title'], MF) - (cw - 4), '宽'))
             svg.add(line(ccx, mod_top if updown > 0 else mod_bottom, ccx, sub_y))
             gw = len(m['funcs']) * BW + (len(m['funcs']) - 1) * BG
             gx = ccx - gw / 2.0
             fcs = [gx + BW / 2.0 + i * (BW + BG) for i in range(len(m['funcs']))]
             svg.add(line(fcs[0], sub_y, fcs[-1], sub_y))
             for fx, fn in zip(fcs, m['funcs']):
+                th, tw = vtext_h(fn, VF, VLH), vtext_w(fn, VF, VLH)
+                if th > BH:
+                    over.append(('func', fn, th - BH, '高'))
+                if tw > BW:
+                    over.append(('func', fn, tw - BW, '宽'))
                 svg.add(line(fx, sub_y, fx, fb if updown > 0 else ft))
                 svg.add(rect(fx - BW / 2, ft, BW, BH))
                 for e in vtext(fx, ft + BH / 2.0, fn, VF, VLH):
@@ -276,7 +326,7 @@ def draw(spec, out_path):
         draw_row(bot, -1)
     mid = boxes[len(boxes) // 2] if (rows == 1 and boxes) else None
     svg.save(out_path)
-    return root_rect, {'trunk_x': cxc, 'mid': mid}
+    return root_rect, {'trunk_x': cxc, 'mid': mid, 'over': over}
 
 
 # ---------------------------------------------------------------- 自检
@@ -315,12 +365,27 @@ def check(path, root_rect, expect, info=None):
         box_x, box_w = info['mid']
         trunk_off = abs((root_rect[0] + root_rect[2] / 2.0) - (box_x + box_w / 2.0))
 
-    print('%-28s size=%dx%d  rect_out=%d  line_through=%d  trunk_off=%.1f  missing=%d'
+    # 文字撑破所在框：竖排功能名超过框高、根节点/模块名超过框宽
+    over = (info or {}).get('over', [])
+
+    print('%-28s size=%dx%d  rect_out=%d  line_through=%d  trunk_off=%.1f  missing=%d  '
+          'text_over=%d'
           % (os.path.basename(path), int(W_), int(H_), len(out_), through,
-             trunk_off, len(missing)))
+             trunk_off, len(missing), len(over)))
     if missing:
         print('   MISSING:', missing)
-    bad = bool(out_ or through or missing) or (trunk_off > 0.1)
+    for kind, text, amt, axis in over:
+        print('   TEXT_OVER: %s「%s」超出框%s %.1f px' % (kind, text, axis, amt))
+    if over:
+        axes = {a for _, _, _, a in over}
+        tip = []
+        if '高' in axes:
+            tip.append('竖排超高：功能框已自动加高仍不够（估算外的字体更挤），'
+                       '把文案拆短或调小 VF / VLH')
+        if '宽' in axes:
+            tip.append('横向超宽：把功能框调宽（BW）、字号调小，或把文案改短')
+        print('   提示：%s。' % '；'.join(tip))
+    bad = bool(out_ or through or missing or over) or (trunk_off > 0.1)
     return not bad
 
 
@@ -379,9 +444,12 @@ def main(argv):
         spec = build_spec(js['root'], js['modules'], js.get('split'), rows)
         modules = js['modules']
 
-    print('modules=%d  rows=%d  上排=%d  下排=%d  (上排宽%d / 下排宽%d)  latin_upright=%s'
+    global BH
+    BH = fit_box_height(modules)               # 功能框高按最长文案自适应（只加不减）
+    print('modules=%d  rows=%d  上排=%d  下排=%d  (上排宽%d / 下排宽%d)  box_h=%d  '
+          'latin_upright=%s'
           % (len(modules), spec.get('rows', 2), len(spec['top']), len(spec['bot']),
-             row_width(spec['top']), row_width(spec['bot']), CFG['latin_upright']))
+             row_width(spec['top']), row_width(spec['bot']), BH, CFG['latin_upright']))
     rr, info = draw(spec, out)
     expect = [spec['root']] + [m['title'] for m in modules] + \
              [f for m in modules for f in m['funcs']]
