@@ -1,37 +1,51 @@
 # -*- coding: utf-8 -*-
 """
-gen_module_tree.py —— 通用「系统功能模块图」生成器
+gen_module_tree.py —— 通用「系统功能模块图」生成器（单排标准版）
 
-风格：
-  根节点居中 + 模块分上下两排 + 功能框竖排文字 + 宋体 + 无箭头 + 无填充色
+版式（唯一）：
+  根节点贴顶居中 → 主母线 → 模块框一层横排 → 子母线 → 功能框（竖排中文）
+  宋体、无箭头、无填充色、连线全黑。
+
+  双排（根居中、模块上下两排）已在 v9 移除：那种版式在文案变长时上排必然越界，
+  且与毕设样例的「第 1、2 层横排、第 3 层竖排」规范不符。旧 spec 里的
+  rows / split 会被忽略并给出提示。
 
 用法：
   python gen_module_tree.py spec.json -o 输出.svg
   python gen_module_tree.py --from-md 结构.md --root "某某管理系统" -o 输出.svg
 
+可选开关：
+  --latin-upright   拉丁串逐字符正立堆叠（AI / JWT 这类短缩写）
+  --compact-cols    列宽按内容（各列不等宽）：图更紧凑，但列宽不等时主干会落在
+                    某个模块框上方而不是间隙正上方，视觉上不如默认整齐
+  --uniform-cols    v11 起已是**默认**行为，保留只为兼容旧命令（等同于不传任何列宽开关）
+
 JSON spec 格式：
   {
     "root": "智慧社区物业管理系统",
     "modules": [
-      {"title": "业主与认证模块", "funcs": ["业主注册", "登录认证", "权限校验", "个人资料"]},
+      {"title": "业主与认证模块", "funcs": ["业主注册", "登录认证", "权限校验"]},
       ...
-    ],
-    "split": null          // 可选：强制上排模块个数（不填=自动按两排等宽择最优）
+    ]
   }
 
 Markdown 表格输入（--from-md）支持这种行：
-  | 1 业主与认证 | 业主注册、登录认证、权限校验、个人资料 |
+  | 1 业主与认证 | 业主注册、登录认证、权限校验 |
 自动识别表头/分隔行，剥离前导序号，补“模块”后缀，功能项按 、,，/／ 切分。
 
 自检项（非零即有问题）：
   rect_out      —— 图元越出画布
   line_through  —— 有连线穿过根节点框内部
-  missing       —— 文字缺失（先按文档序拼串再匹配，避免竖排拆字误报）
+  trunk_off     —— 主干竖线与「整排中心」「根框中心」的水平偏差，须 0
+                   （整排左右留白对称，根框正对整排中心，主干落在主母线上）
+  margin_off    —— 模块排左右留白之差，须 0（否则整张图看着偏）
+  col_diff      —— 模块框最大宽度与最小宽度之差；默认（等宽列）须 0
+  missing       —— 文字缺失（先按文档序拼串、反转义、去空白再匹配）
   text_over     —— 文字撑破所在的框（竖排功能名 > 框高，或根节点/模块名 > 框宽）
 
-功能框高度会自动适配最长文案（只加不减：默认 152 是下限），
-所以文案再长也不会撑爆框——真撑爆了会被 text_over 抓住并让退出码变 1。
+功能框高度会自动适配最长文案（只加不减：默认 152 是下限）。
 """
+import html
 import os
 import re
 import sys
@@ -51,7 +65,7 @@ def esc(s):
 
 
 def text_w(s, fs=14):
-    """宋体估宽：汉字约 0.53em，西文约 1.0em"""
+    """宋体估宽：汉字约 1.0em，西文约 0.53em"""
     return sum(fs * (1.0 if ord(ch) > 127 else 0.53) for ch in s)
 
 
@@ -174,6 +188,10 @@ MF, MODH = 14, 36                 # 模块框：字号 / 高
 RW, RH, RF = 300, 46, 16          # 根节点框：宽 / 高 / 字号
 GAP, MARGIN = 40, 40              # 列间距 / 画布边距
 BUS_GAP, G1, G2, G3 = 86, 40, 34, 24   # 根→主母线 / 模块→主母线 / 模块→子母线 / 子母线→功能框
+BOTTOM_PAD = 28                   # 功能框底边到画布底边的留白
+
+# 运行期开关（由命令行设置）
+CFG = {'latin_upright': False, 'uniform_cols': True}
 
 
 def fit_box_height(modules, base=None, pad=BH_PAD):
@@ -194,156 +212,138 @@ def col_width(mod):
     return max(gw, text_w(mod['title'], MF) + 26)
 
 
-def row_width(mods):
-    return sum(col_width(m) for m in mods) + GAP * (len(mods) - 1) if mods else 0
+def col_widths(mods):
+    """每列的宽度。
 
+    **默认等宽**（全部取最大值）：模块框等宽、主干必然正对中间两列的间隙，
+    视觉最整齐 —— 列宽不等时主干会落在某个模块框上方而不是间隙正上方，看着像歪了。
+    代价是宽列多的图会变宽、窄列的模块框里留白。
 
-def row_ref_offset(mods):
-    """该排「主干竖线应对准的点」相对整排左边缘的偏移
-
-    奇数列 → 中间那一列的中心（根节点正对中间模块）
-    偶数列 → 中间两列之间的间隙中点
-    不这么做的话，列宽不等时母线/整排中心与中间模块中心会错开几 px，看着就是「线歪了」。
+    `--compact-cols` 时改回按内容取宽，图更紧凑。
     """
-    n = len(mods)
-    if not n:
-        return 0.0
-    start = [0.0]                                   # start[j] = 第 j 列相对整排左边缘的偏移
-    for m in mods:
-        start.append(start[-1] + col_width(m) + GAP)
-    if n % 2 == 1:
-        j = n // 2
-        return start[j] + col_width(mods[j]) / 2.0
-    j = n // 2
-    return start[j] - GAP / 2.0
+    ws = [col_width(m) for m in mods]
+    if CFG['uniform_cols'] and ws:
+        return [max(ws)] * len(ws)
+    return ws
 
 
-def auto_split(mods):
-    """保持原始顺序，枚举切分点，选「上下两排宽度差最小」的方案"""
-    best, k_best = None, 1
-    for k in range(1, len(mods)):
-        diff = abs(row_width(mods[:k]) - row_width(mods[k:]))
-        if best is None or diff < best:
-            best, k_best = diff, k
-    return k_best
+def row_width(mods):
+    return sum(col_widths(mods)) + GAP * (len(mods) - 1) if mods else 0
 
 
-def build_spec(root, modules, split=None, rows=2):
-    """rows=1：全部模块单排横排（根在顶部居中）；rows=2：模块分上下两排（根在正中）"""
-    if rows == 1:
-        return {'root': root, 'top': list(modules), 'bot': [], 'rows': 1}
-    k = split if (split and 0 < split < len(modules)) else auto_split(modules)
-    return {'root': root, 'top': modules[:k], 'bot': modules[k:], 'rows': 2}
+def row_center_from_svg_rects(mod_rects):
+    """由 SVG 里**实际画出来**的模块框反推整排中心（自检用，不复用 draw 的中间量）"""
+    if not mod_rects:
+        return None
+    return (min(x for x, _ in mod_rects) + max(x + w for x, w in mod_rects)) / 2.0
 
 
-def draw(spec, out_path):
-    top, bot = spec['top'], spec['bot']
-    rows = spec.get('rows', 2)
-    x0_single = None
-    if rows == 1:
-        # 单排：把「主干应对准的点」钉到画布中心，整排据此左偏/右偏，
-        # 这样根节点、主干、中间模块三者严格共线（不会差几 px 显得歪）。
-        total = row_width(top)
-        ref = row_ref_offset(top)
-        # 画布两侧都留出足够空间：偏移量 |ref - total/2| 要加到较窄的一侧
-        W = max(total + 2 * MARGIN + 2 * abs(ref - total / 2.0),
-                RW + 2 * MARGIN)
-        cxc = W / 2.0
-        x0_single = cxc - ref
-        cy = MARGIN + RH / 2.0            # 根贴顶
-    else:
-        # 排宽比根节点框还窄时（模块很少），画布必须至少容得下根框，否则根框越界
-        W = max(max(row_width(top), row_width(bot)) + MARGIN * 2, RW + MARGIN * 2)
-        cxc = W / 2.0
-        cy = 400.0
-    H = cy + BUS_GAP + G1 + MODH + G2 + G3 + BH + 28
+def validate_modules(modules, src):
+    """输入校验：空列表 / 空标题 / 空功能项都给出可读报错，而不是抛 IndexError"""
+    if not modules:
+        sys.exit('错误：%s 里没有解析出任何模块（至少要一行「| 模块 | 功能项 |」）' % src)
+    for i, m in enumerate(modules, 1):
+        title = (m.get('title') or '').strip()
+        if not title:
+            sys.exit('错误：第 %d 个模块缺少 title' % i)
+        funcs = [str(f).strip() for f in (m.get('funcs') or []) if str(f).strip()]
+        if not funcs:
+            sys.exit('错误：模块「%s」没有功能项（funcs 为空），功能模块图每个模块至少要有一个功能框' % title)
+        m['title'] = title
+        m['funcs'] = funcs
+
+
+def draw(root, modules, out_path):
+    """单排布局：根贴顶居中，模块与功能框全部在其下方
+
+    整排**左右留白严格相等**，根框与主干都对准整排中心。
+    （v9 之前是把「中间两列的间隙中点」钉到画布中心，列宽不等时整排会整体偏向一侧，
+    左 40px 右 160px 那种，看着就是「不对称」。）
+    """
+    total = row_width(modules)
+    widths = col_widths(modules)
+    cols = []
+    x = 0.0
+    for cw in widths:
+        cols.append((x, cw))
+        x += cw + GAP
+
+    W = max(total + 2 * MARGIN, RW + 2 * MARGIN)
+    cxc = W / 2.0
+    x0 = cxc - total / 2.0
+
+    cy = MARGIN + RH / 2.0                       # 根贴顶
+    bus_y = cy + BUS_GAP                         # 主母线
+    mod_top = bus_y + G1
+    mod_bottom = mod_top + MODH
+    sub_y = mod_bottom + G2                      # 子母线
+    ft = sub_y + G3                              # 功能框顶
+    fb = ft + BH                                 # 功能框底
+    H = fb + BOTTOM_PAD
 
     svg = Svg(W, H)
-    boxes = []
-    over = []                                  # 文字撑破框的清单（供 text_over 自检）
+    over = []                                    # 文字撑破框的清单（供 text_over 自检）
     root_rect = (cxc - RW / 2, cy - RH / 2, RW, RH)
     svg.add(rect(*root_rect, sw=1.6))
-    svg.add(T(cxc, cy + RF * 0.36, spec['root'], RF))
-    if text_w(spec['root'], RF) > RW - 10:
-        over.append(('root', spec['root'],
-                     text_w(spec['root'], RF) - (RW - 10), '宽'))
+    svg.add(T(cxc, cy + RF * 0.36, root, RF))
+    if text_w(root, RF) > RW - 10:
+        over.append(('root', root, text_w(root, RF) - (RW - 10), '宽'))
 
-    def draw_row(mods, updown, x0=None):
-        """updown=+1 上排（功能框朝上）；-1 下排（功能框朝下）"""
-        if not mods:
-            return
-        total = row_width(mods)
-        if x0 is None:
-            x0 = (W - total) / 2.0
-        bus_y = cy + updown * -BUS_GAP
-        if updown > 0:
-            mod_bottom, mod_top = bus_y - G1, bus_y - G1 - MODH
-            sub_y = mod_top - G2
-            fb, ft = sub_y - G3, sub_y - G3 - BH
-        else:
-            mod_top, mod_bottom = bus_y + G1, bus_y + G1 + MODH
-            sub_y = mod_bottom + G2
-            ft, fb = sub_y + G3, sub_y + G3 + BH
+    centers = []
+    x = x0
+    for m, (_, cw) in zip(modules, cols):
+        centers.append((x + cw / 2.0, m, cw))
+        x += cw + GAP
 
-        centers = []
-        for m in mods:
-            cw = col_width(m)
-            centers.append((x0 + cw / 2.0, m, cw))
-            boxes.append((x0, cw))
-            x0 += cw + GAP
+    # 主母线 + 主干：主干从根框的**下边**出发（取外侧边，否则会把根框捅穿）
+    svg.add(line(centers[0][0], bus_y, centers[-1][0], bus_y))
+    svg.add(line(cxc, cy + RH / 2.0, cxc, bus_y))
 
-        # 主母线 + 主干：主干必须从根框的「外侧边」出发（上排取上边、下排取下边）
-        svg.add(line(centers[0][0], bus_y, centers[-1][0], bus_y))
-        svg.add(line(cxc, cy - updown * (RH / 2.0), cxc, bus_y))
+    for ccx, m, cw in centers:
+        svg.add(line(ccx, bus_y, ccx, mod_top))
+        svg.add(rect(ccx - cw / 2, mod_top, cw, MODH))
+        svg.add(T(ccx, mod_top + MODH / 2 + MF * 0.36, m['title'], MF))
+        if text_w(m['title'], MF) > cw - 4:
+            over.append(('module', m['title'], text_w(m['title'], MF) - (cw - 4), '宽'))
+        svg.add(line(ccx, mod_bottom, ccx, sub_y))
+        n = len(m['funcs'])
+        gw = n * BW + (n - 1) * BG
+        gx = ccx - gw / 2.0
+        fcs = [gx + BW / 2.0 + i * (BW + BG) for i in range(n)]
+        svg.add(line(fcs[0], sub_y, fcs[-1], sub_y))
+        for fx, fn in zip(fcs, m['funcs']):
+            th, tw = vtext_h(fn, VF, VLH), vtext_w(fn, VF, VLH)
+            if th > BH:
+                over.append(('func', fn, th - BH, '高'))
+            if tw > BW:
+                over.append(('func', fn, tw - BW, '宽'))
+            svg.add(line(fx, sub_y, fx, ft))
+            svg.add(rect(fx - BW / 2, ft, BW, BH))
+            for e in vtext(fx, ft + BH / 2.0, fn, VF, VLH):
+                svg.add(e)
 
-        for ccx, m, cw in centers:
-            svg.add(line(ccx, bus_y, ccx, mod_bottom if updown > 0 else mod_top))
-            svg.add(rect(ccx - cw / 2, mod_top, cw, MODH))
-            svg.add(T(ccx, mod_top + MODH / 2 + MF * 0.36, m['title'], MF))
-            if text_w(m['title'], MF) > cw - 4:
-                over.append(('module', m['title'],
-                             text_w(m['title'], MF) - (cw - 4), '宽'))
-            svg.add(line(ccx, mod_top if updown > 0 else mod_bottom, ccx, sub_y))
-            gw = len(m['funcs']) * BW + (len(m['funcs']) - 1) * BG
-            gx = ccx - gw / 2.0
-            fcs = [gx + BW / 2.0 + i * (BW + BG) for i in range(len(m['funcs']))]
-            svg.add(line(fcs[0], sub_y, fcs[-1], sub_y))
-            for fx, fn in zip(fcs, m['funcs']):
-                th, tw = vtext_h(fn, VF, VLH), vtext_w(fn, VF, VLH)
-                if th > BH:
-                    over.append(('func', fn, th - BH, '高'))
-                if tw > BW:
-                    over.append(('func', fn, tw - BW, '宽'))
-                svg.add(line(fx, sub_y, fx, fb if updown > 0 else ft))
-                svg.add(rect(fx - BW / 2, ft, BW, BH))
-                for e in vtext(fx, ft + BH / 2.0, fn, VF, VLH):
-                    svg.add(e)
-
-    if rows == 1:
-        draw_row(top, -1, x0_single)      # 单排：模块与功能框全部在根节点下方
-    else:
-        draw_row(top, +1)
-        draw_row(bot, -1)
-    mid = boxes[len(boxes) // 2] if (rows == 1 and boxes) else None
     svg.save(out_path)
-    return root_rect, {'trunk_x': cxc, 'mid': mid, 'over': over}
+    return root_rect, {'trunk_x': cxc, 'over': over}
 
 
 # ---------------------------------------------------------------- 自检
+RECT_RE = re.compile(r'<rect x="([-\d.]+)" y="([-\d.]+)" width="([\d.]+)" '
+                     r'height="([\d.]+)" fill="none"')
+LINE_RE = re.compile(r'<line x1="([-\d.]+)" y1="([-\d.]+)" '
+                     r'x2="([-\d.]+)" y2="([-\d.]+)"')
+
+
 def check(path, root_rect, expect, info=None):
     s = open(path, encoding='utf-8').read()
     W_, H_ = map(float, re.search(r'viewBox="0 0 ([\d.]+) ([\d.]+)"', s).groups())
 
-    rects = [tuple(map(float, r)) for r in
-             re.findall(r'<rect x="([-\d.]+)" y="([-\d.]+)" width="([\d.]+)" '
-                        r'height="([\d.]+)" fill="none"', s)]
+    rects = [tuple(map(float, r)) for r in RECT_RE.findall(s)]
     out_ = [b for b in rects if b[0] < 0 or b[1] < 0
             or b[0] + b[2] > W_ or b[1] + b[3] > H_]
 
     rx0, ry0, rw, rh = root_rect
     eps, through = 1.0, 0
-    for m in re.finditer(r'<line x1="([-\d.]+)" y1="([-\d.]+)" '
-                         r'x2="([-\d.]+)" y2="([-\d.]+)"', s):
+    for m in LINE_RE.finditer(s):
         a, b, c, d = map(float, m.groups())
         if abs(b - d) < 0.5:
             if (ry0 + eps < b < ry0 + rh - eps
@@ -354,26 +354,55 @@ def check(path, root_rect, expect, info=None):
                     and min(max(b, d), ry0 + rh) - max(min(b, d), ry0) > eps):
                 through += 1
 
-    # 竖排会把一个词拆成多个 <text>（且 ASCII 段会 strip 掉空格），
-    # 因此必须先把所有 <text> 内容按文档序拼成一整串、并去掉空白后再匹配。
-    flat = ''.join(re.findall(r'<text[^>]*>([^<]*)</text>', s)).replace(' ', '')
+    # 竖排会把一个词拆成多个 <text>（且 ASCII 段会 strip 掉空格），写入时又把
+    # & < > 转义成了实体 —— 因此必须先反转义、再按文档序拼成一整串、去空白后匹配。
+    flat = html.unescape(''.join(re.findall(r'<text[^>]*>([^<]*)</text>', s))).replace(' ', '')
     missing = [e for e in expect if e.replace(' ', '') not in flat]
 
-    # 单排：主干竖线必须与中间那个模块框的中心严格共线（差 0.1px 以上眼睛就看得出歪）
-    trunk_off = -1.0
-    if info and info.get('mid'):
-        box_x, box_w = info['mid']
-        trunk_off = abs((root_rect[0] + root_rect[2] / 2.0) - (box_x + box_w / 2.0))
+    # 主干竖线必须同时对准「整排中心」与「根框中心」（差 0.1px 以上眼睛就看得出歪）；
+    # 模块排左右留白也必须相等，否则整张图看着偏向一侧。
+    # 这些量都从 SVG 里**实际画出的**图元反推，而不是复用 draw 的中间量，
+    # 这样 draw 与 check 两处算法一旦漂移就会被抓到。
+    mod_rects = sorted((b[0], b[2]) for b in rects if abs(b[3] - MODH) < 0.5
+                       and not (abs(b[0] - rx0) < 0.5 and abs(b[2] - rw) < 0.5))
+    trunk_x, trunk_missing = None, False
+    root_bottom = ry0 + rh
+    for m in LINE_RE.finditer(s):
+        a, b, c, d = map(float, m.groups())
+        if abs(a - c) < 0.5 and abs(min(b, d) - root_bottom) < 0.5 and max(b, d) > root_bottom + 1:
+            trunk_x = a
+            break
+    row_cx = row_center_from_svg_rects(mod_rects)
+    if trunk_x is None or row_cx is None:
+        trunk_off = -1.0
+        trunk_missing = True
+        margin_off = -1.0
+        col_diff = -1.0
+    else:
+        root_cx = rx0 + rw / 2.0
+        trunk_off = max(abs(trunk_x - row_cx), abs(trunk_x - root_cx))
+        row_l = min(x for x, _ in mod_rects)
+        row_r = max(x + w for x, w in mod_rects)
+        margin_off = abs(row_l - (W_ - row_r))
+        ws = [w for _, w in mod_rects]
+        col_diff = max(ws) - min(ws)
 
     # 文字撑破所在框：竖排功能名超过框高、根节点/模块名超过框宽
     over = (info or {}).get('over', [])
 
-    print('%-28s size=%dx%d  rect_out=%d  line_through=%d  trunk_off=%.1f  missing=%d  '
-          'text_over=%d'
+    print('%-28s size=%dx%d  rect_out=%d  line_through=%d  trunk_off=%.1f  margin_off=%.1f  '
+          'col_diff=%.1f  missing=%d  text_over=%d'
           % (os.path.basename(path), int(W_), int(H_), len(out_), through,
-             trunk_off, len(missing), len(over)))
+             trunk_off, margin_off, col_diff, len(missing), len(over)))
     if missing:
         print('   MISSING:', missing)
+    if trunk_missing:
+        print('   TRUNK: 在 SVG 里没找到从根框下边出发的主干竖线，或没找到模块框')
+    elif margin_off > 0.1:
+        print('   MARGIN: 模块排左右留白不等（差 %.1f px），整张图会偏向一侧' % margin_off)
+    if not trunk_missing and col_diff > 0.1 and CFG['uniform_cols']:
+        print('   COLS: 模块框不等宽（差 %.1f px），主干可能落在某个模块框上方而不是间隙正上方'
+              % col_diff)
     for kind, text, amt, axis in over:
         print('   TEXT_OVER: %s「%s」超出框%s %.1f px' % (kind, text, axis, amt))
     if over:
@@ -385,7 +414,9 @@ def check(path, root_rect, expect, info=None):
         if '宽' in axes:
             tip.append('横向超宽：把功能框调宽（BW）、字号调小，或把文案改短')
         print('   提示：%s。' % '；'.join(tip))
-    bad = bool(out_ or through or missing or over) or (trunk_off > 0.1)
+    bad = bool(out_ or through or missing or over or trunk_missing) \
+        or trunk_off > 0.1 or margin_off > 0.1 \
+        or (CFG['uniform_cols'] and col_diff > 0.1)
     return not bad
 
 
@@ -419,39 +450,73 @@ def parse_md(path, sep=SEP_DEFAULT):
     return mods
 
 
+def argval(argv, name):
+    return argv[argv.index(name) + 1] if name in argv else None
+
+
 def main(argv):
-    out = argv[argv.index('-o') + 1] if '-o' in argv else '功能模块图.svg'
+    if not argv:
+        print(__doc__)
+        return 2
+    out = argval(argv, '-o') or '功能模块图.svg'
     if '--latin-upright' in argv:
         CFG['latin_upright'] = True
-    rows = 1 if '--rows' in argv and argv[argv.index('--rows') + 1] == '1' else None
+    if '--uniform-cols' in argv:
+        CFG['uniform_cols'] = True          # v11 起已是默认，留着兼容旧命令
+    if '--compact-cols' in argv:
+        CFG['uniform_cols'] = False
+
+    for flag, val in (('--rows', argval(argv, '--rows')), ('--split', argval(argv, '--split'))):
+        if val is not None:
+            print('提示：%s 已废弃（双排版式已移除），本图固定为单排；该参数被忽略。' % flag)
+
     if '--from-md' in argv:
-        md = argv[argv.index('--from-md') + 1]
+        md = argval(argv, '--from-md')
+        if not os.path.isfile(md):
+            sys.exit('错误：找不到输入文件 %s' % md)
         modules = parse_md(md, SEP_WITH_SLASH if '--slash-split' in argv else SEP_DEFAULT)
-        root = argv[argv.index('--root') + 1] if '--root' in argv else (
+        root = argval(argv, '--root') or (
             re.sub(r'^#+\s*', '', open(md, encoding='utf-8').readline()).strip() or '系统')
-        if '--order' in argv:
-            # --order 1,2,4,5 ：按文档编号指定「放上排」的模块，其余按原顺序放下排
-            idx = [int(x) - 1 for x in argv[argv.index('--order') + 1].split(',')]
-            front = [modules[i] for i in idx]
-            rest = [m for j, m in enumerate(modules) if j not in idx]
-            modules = front + rest
-            spec = build_spec(root, modules, split=len(idx), rows=rows or 2)
-        else:
-            spec = build_spec(root, modules, rows=rows or 2)
+        src = md
     else:
-        js = json.load(open(argv[0], encoding='utf-8'))
-        rows = rows or js.get('rows', 2)
-        spec = build_spec(js['root'], js['modules'], js.get('split'), rows)
-        modules = js['modules']
+        spec_path = argv[0]
+        if not os.path.isfile(spec_path):
+            sys.exit('错误：找不到输入文件 %s' % spec_path)
+        try:
+            js = json.load(open(spec_path, encoding='utf-8'))
+        except Exception as e:
+            sys.exit('错误：%s 不是合法 JSON：%s' % (spec_path, e))
+        for key in ('rows', 'split'):
+            if key in js:
+                print('提示：spec 里的 %s 已废弃（双排版式已移除），本图固定为单排；该字段被忽略。' % key)
+        if not js.get('root'):
+            sys.exit('错误：spec 缺少 root（根节点文字）')
+        if not isinstance(js.get('modules'), list):
+            sys.exit('错误：spec 缺少 modules 数组')
+        root, modules, src = js['root'], js['modules'], spec_path
+
+    validate_modules(modules, src)
+
+    order = argval(argv, '--order')
+    if order:
+        try:
+            idx = [int(x) - 1 for x in order.split(',')]
+        except ValueError:
+            sys.exit('错误：--order 只能写模块编号，收到：%s' % order)
+        bad = [i + 1 for i in idx if i < 0 or i >= len(modules)]
+        if bad:
+            sys.exit('错误：--order 里的编号 %s 越界（共 %d 个模块，编号 1~%d）'
+                     % (bad, len(modules), len(modules)))
+        modules = [modules[i] for i in idx] + \
+                  [m for j, m in enumerate(modules) if j not in idx]
 
     global BH
     BH = fit_box_height(modules)               # 功能框高按最长文案自适应（只加不减）
-    print('modules=%d  rows=%d  上排=%d  下排=%d  (上排宽%d / 下排宽%d)  box_h=%d  '
-          'latin_upright=%s'
-          % (len(modules), spec.get('rows', 2), len(spec['top']), len(spec['bot']),
-             row_width(spec['top']), row_width(spec['bot']), BH, CFG['latin_upright']))
-    rr, info = draw(spec, out)
-    expect = [spec['root']] + [m['title'] for m in modules] + \
+    print('modules=%d  版式=单排  排宽=%d  box_h=%d  latin_upright=%s  列宽=%s'
+          % (len(modules), row_width(modules), BH, CFG['latin_upright'],
+             '等宽' if CFG['uniform_cols'] else '按内容'))
+    rr, info = draw(root, modules, out)
+    expect = [root] + [m['title'] for m in modules] + \
              [f for m in modules for f in m['funcs']]
     ok = check(out, rr, expect, info)
     print('SVG ->', os.path.abspath(out), '| self-check', 'OK' if ok else 'FAILED')

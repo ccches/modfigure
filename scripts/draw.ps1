@@ -5,7 +5,7 @@
     command. Exits non-zero when the generator self-check fails.
 
     Usage (arguments are forwarded verbatim to gen_module_tree.py):
-      .\draw.ps1 --from-md .\examples\case1-community-double-row\structure.md `
+      .\draw.ps1 --from-md .\examples\case1-community-single-row\structure.md `
                  --root "Some System" -o .\out\fig.svg
       .\draw.ps1 .\examples\case2-library-single-row\spec.json -o .\out\fig.svg --latin-upright
 
@@ -24,7 +24,7 @@ $here = Split-Path -Parent $MyInvocation.MyCommand.Path
 
 if ($args.Count -eq 0) {
     Write-Output 'usage: .\draw.ps1 <gen_module_tree.py args> [-NoPng] [-Python <exe>]'
-    Write-Output 'example: .\draw.ps1 --from-md .\examples\case1-community-double-row\structure.md --root "My System" -o .\out\fig.svg'
+    Write-Output 'example: .\draw.ps1 --from-md .\examples\case1-community-single-row\structure.md --root "My System" -o .\out\fig.svg'
     exit 1
 }
 

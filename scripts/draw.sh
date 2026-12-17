@@ -2,7 +2,7 @@
 # draw.sh - one-shot wrapper: generate the SVG, then optionally render a PNG.
 #
 # Usage:
-#   ./scripts/draw.sh --from-md examples/case1-community-double-row/structure.md \
+#   ./scripts/draw.sh --from-md examples/case1-community-single-row/structure.md \
 #                     --root "Some System" -o out/fig.svg
 #   ./scripts/draw.sh examples/case2-library-single-row/spec.json -o out/fig.svg --latin-upright
 #
@@ -35,7 +35,10 @@ if command -v node >/dev/null 2>&1; then
   done
   if [ -n "$OUT" ]; then
     echo "== render PNG (optional) =="
-    (cd "$HERE" && node render_svg2png.js "$OUT") || echo "note: PNG skipped"
+    # Do NOT cd into $HERE first: -o is usually a path relative to the caller's
+    # working directory, and render_svg2png.js resolves it from cwd. Changing the
+    # directory here made every relative -o silently fail to render.
+    node "$HERE/render_svg2png.js" "$OUT" || echo "note: PNG skipped"
   fi
 else
   echo "== node not found, PNG skipped (SVG is enough) =="
